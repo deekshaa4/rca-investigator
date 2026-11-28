@@ -258,6 +258,8 @@ body.empty .dock { position: relative; }
   <div class="menu" id="menu" role="menu" hidden>
     <label class="item"><span class="label">AI model<small>Off = faster, rules only</small></span>
       <span class="switch"><input type="checkbox" id="use-llm" checked><span></span></span></label>
+    <label class="item" id="brain-row" hidden><span class="label">Brain<small id="brain-note">Which AI writes the answers</small></span>
+      <select id="brain" aria-label="Which AI to use"></select></label>
     <label class="item"><span class="label">Remember cases 🧠<small>Tiny notes on this computer, to learn from past cases</small></span>
       <span class="switch"><input type="checkbox" id="remember"><span></span></span></label>
     <div class="item" id="forget-row" hidden><span class="label"><small>Delete everything CuteBot remembers</small></span><button class="link-btn" id="forget">Forget all</button></div>
@@ -298,7 +300,7 @@ body.empty .dock { position: relative; }
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </div>
   </form>
-  <p class="hint">Everything stays on this computer<span class="wide-only"> · Enter to send, Shift+Enter for a new line · drop files anywhere</span></p>
+  <p class="hint"><span id="privacy-note">Everything stays on this computer</span><span class="wide-only"> · Enter to send, Shift+Enter for a new line · drop files anywhere</span></p>
 </div>
 
 <div id="cutebot" title="CuteBot" class="big">
@@ -498,7 +500,7 @@ async function send(text) {
   let stream = null, streamText = "", gotReport = false;
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: sessionId, message: text, llm: $("#use-llm").checked, remember: $("#remember").checked, charts: $("#charts").value }) });
+      body: JSON.stringify({ session: sessionId, message: text, llm: $("#use-llm").checked, remember: $("#remember").checked, charts: $("#charts").value, brain: $("#brain").value || null }) });
     if (!res.ok) throw new Error(`Request failed (${res.status})`);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -730,6 +732,32 @@ $("#new-chat").addEventListener("click", async () => {
   setTimeout(() => home("Fresh start! ✨"), 30);
 });
 
+/* ---------- brain (local first, cloud optional) ---------- */
+function setupBrains(info) {
+  const sel = $("#brain"), brains = info.brains || [];
+  if (brains.length < 2) return;  // nothing to choose
+  sel.innerHTML = brains.map((b) => `<option value="${esc(b.id)}">${esc(b.label)}</option>`).join("");
+  const saved = store.get("cutebot-brain", "");
+  const ok = brains.some((b) => b.id === saved && b.where !== "cloud");
+  sel.value = ok ? saved : info.default_brain;
+  sel.dataset.prev = sel.value;
+  $("#brain-row").hidden = false;
+  const note = () => {
+    const cloud = brains.find((b) => b.id === sel.value)?.where === "cloud";
+    $("#privacy-note").textContent = cloud ? "☁️ Cloud brain on: messages and documents are sent to the cloud AI" : "Everything stays on this computer";
+    $("#brain-note").textContent = cloud ? "Faster and smarter; your text leaves this computer" : "Private: runs on this computer";
+  };
+  note();
+  sel.addEventListener("change", () => {
+    const b = brains.find((x) => x.id === sel.value);
+    if (b?.where === "cloud" && !confirm(`With the cloud brain, your messages and the text of your documents are sent to ${b.label.split(" · ").pop()} to be answered. Nothing is sent until you ask something. Continue?`)) {
+      sel.value = sel.dataset.prev; return;
+    }
+    sel.dataset.prev = sel.value; store.set("cutebot-brain", sel.value); note();
+    hop(b?.where === "cloud" ? "Cloud brain on ☁️" : "Thinking locally 🏠");
+  });
+}
+
 /* ---------- settings (charts, memory) ---------- */
 function setupCharts(vision) {
   const sel = $("#charts");
@@ -765,7 +793,7 @@ $("#forget").addEventListener("click", async () => {
 });
 
 /* ---------- start ---------- */
-fetch("/api/info").then((r) => r.json()).then((info) => setupCharts(info.vision || {})).catch(() => setupCharts({}));
+fetch("/api/info").then((r) => r.json()).then((info) => { setupCharts(info.vision || {}); setupBrains(info); }).catch(() => setupCharts({}));
 if (innerWidth < 600) input.placeholder = "Ask or paste anything…";
 requestAnimationFrame(() => {
   bot.style.transition = "none";  // appear in place, then walk normally

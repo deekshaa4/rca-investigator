@@ -107,3 +107,111 @@ class OllamaClient:
             return json.loads(text)
         except json.JSONDecodeError as exc:
             raise LLMError(f"model did not return valid JSON: {text[:200]}") from exc
+
+
+class CloudClient:
+    """Any OpenAI-compatible chat service: your own server (vLLM, LM Studio, Ollama on a
+    rented GPU) or a hosted provider. Used only when configured and chosen by the user,
+    because the text of the conversation and documents is sent to that service.
+
+    Configure with RCA_CLOUD_LLM_URL (e.g. https://api.example.com/v1),
+    RCA_CLOUD_LLM_MODEL and RCA_CLOUD_LLM_KEY.
+    """
+
+    def __init__(self, base_url: str, model: str, api_key: str | None = None,
+                 timeout: float = 120):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+
+    @property
+    def host(self) -> str:
+        from urllib.parse import urlparse
+
+        return urlparse(self.base_url).hostname or self.base_url
+
+    def _post(self, body: dict) -> Any:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(f"{self.base_url}/chat/completions",
+                                     data=json.dumps(body).encode(), headers=headers)
+        try:
+            return urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:300]
+            raise LLMError(f"cloud model error {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise LLMError(f"cannot reach the cloud model at {self.host}: {exc}") from exc
+
+    def _messages(self, prompt: str, system: str | None) -> list[dict]:
+        return ([{"role": "system", "content": system}] if system else []) + [
+            {"role": "user", "content": prompt}]
+
+    def chat(self, prompt: str, system: str | None = None,
+             json_schema: dict[str, Any] | None = None, temperature: float = 0.1) -> str:
+        body: dict[str, Any] = {"model": self.model, "temperature": temperature,
+                                "messages": self._messages(prompt, system)}
+        if json_schema is not None:
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "reply", "schema": json_schema}}
+        with self._post(body) as resp:
+            reply = json.load(resp)
+        try:
+            return reply["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMError(f"unexpected reply from the cloud model: {str(reply)[:200]}") from exc
+
+    def chat_json(self, prompt: str, json_schema: dict[str, Any], system: str | None = None) -> Any:
+        hint = "\nReply with JSON only, matching this schema:\n" + json.dumps(json_schema)
+        text = self.chat(prompt, system=(system or "") + hint, json_schema=json_schema)
+        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"cloud model did not return valid JSON: {text[:200]}") from exc
+
+    def chat_stream(self, prompt: str, system: str | None = None,
+                    temperature: float = 0.1) -> Iterator[str]:
+        body = {"model": self.model, "temperature": temperature, "stream": True,
+                "messages": self._messages(prompt, system)}
+        with self._post(body) as resp:
+            for raw in resp:
+                line = raw.decode(errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    piece = json.loads(data)["choices"][0].get("delta", {}).get("content")
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
+                if piece:
+                    yield piece
+
+
+def cloud_llm() -> CloudClient | None:
+    """The cloud brain, only if the person running CuteBot configured one."""
+    url, model = os.environ.get("RCA_CLOUD_LLM_URL"), os.environ.get("RCA_CLOUD_LLM_MODEL")
+    return CloudClient(url, model, os.environ.get("RCA_CLOUD_LLM_KEY")) if url and model else None
+
+
+def local_text_models(host: str = DEFAULT_HOST) -> list[str]:
+    """Text models installed in Ollama (vision and embedding models left out)."""
+    skip = ("embed", "vl", "vision", "llava", "moondream", "minicpm-v", "bakllava")
+    try:
+        names = OllamaClient(host=host, timeout=3).installed_models()
+    except Exception:  # noqa: BLE001 (Ollama not running)
+        return []
+    return [n for n in names if not any(s in n.lower() for s in skip)]
+
+
+def brain_label(model: str) -> str:
+    import re
+
+    size = re.search(r"(\d+(?:\.\d+)?)b\b", model.lower())
+    b = float(size.group(1)) if size else 0
+    kind = "Small" if b and b < 5 else "Bigger" if b and b < 10 else "Large" if b else "Local"
+    return f"{kind} · {model} · on this computer"

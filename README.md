@@ -118,6 +118,18 @@ With no data at all, CuteBot can still answer general questions, clearly labelle
 - **Human small talk.** "Hi!", "I'll send it in a minute", "sorry, I forgot", "can I share some docs?" get a friendly reply instantly, without the model. The replies live in a plain file, [`replies.md`](src/rca_investigator/replies.md) (about 170 replies for 15 situations), so they're easy to read and extend, and CuteBot avoids repeating itself.
 - **Case notes (off by default).** Switch on **🧠 Remember** and, after each investigation, CuteBot writes a tiny Markdown note on this computer: what happened, the cause, the fix, how sure it was. Next time it recognises a similar case ("this reminds me of…"), and when you correct it ("no, it was actually the database") the correction is added to the note and shown next time. No model training, nothing leaves the computer, and **Forget** (or `rca memory --forget`) deletes everything. `rca memory` lists the notes; `rca serve --no-memory` turns the feature off.
 
+### Choose the brain (local first, cloud optional)
+
+The ⚙️ menu shows a **Brain** picker when more than one is available:
+
+| Brain | How to get it | Trade-off |
+|---|---|---|
+| Small, on this computer (default) | `ollama pull qwen2.5:3b` | private and free; fine for most cases |
+| Bigger, on this computer | e.g. `ollama pull qwen2.5:7b` (listed automatically once installed) | private; better on messy documents, slower on 8 GB machines |
+| Cloud | any OpenAI-compatible service: your own GPU server or a hosted provider (`RCA_CLOUD_LLM_URL`, `RCA_CLOUD_LLM_MODEL`, `RCA_CLOUD_LLM_KEY`) | fastest and smartest; **messages and document text leave the computer**, so the user confirms first and the page shows a cloud notice while it's on |
+
+The guardrails (quote checks, citation checks, rule-based verdicts) apply whichever brain answers, and the control centre's Inspector records which brain was used.
+
 ### Control centre (for whoever runs CuteBot)
 
 `rca serve` also opens a control centre at `/admin`, available **only from the same computer**:

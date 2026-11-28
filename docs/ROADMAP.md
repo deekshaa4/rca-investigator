@@ -32,6 +32,7 @@ A focused 2-week build, using only free and open tools.
 - [x] Request routing: summaries, questions, unshared files, no invented incidents
 - [x] Control centre: inspector, replies editor, settings and look, health checks
 - [x] 2026 redesign of the chat page, with streaming answers
+- [x] Brain picker: small or bigger local model, optional cloud model
 
 ## Later
 

@@ -17,6 +17,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path, PurePath
 
 from fastapi import FastAPI, HTTPException
@@ -28,7 +29,7 @@ from .chat import Conversation, Session
 from .documents import DOC_TYPES, load_document
 from .ingest import IngestError, read_file
 from .investigate import ChatClient, to_markdown
-from .llm import OllamaClient
+from .llm import OllamaClient, brain_label, cloud_llm, local_text_models
 from .memory import DEFAULT_DIR, CaseNotes
 from .settings import Settings
 from .simulate import generate_incident
@@ -39,6 +40,7 @@ from .trace import start as start_trace
 from .vision import cloud_vision, local_vision
 
 BOT_NAME = "CuteBot"
+BRAIN: ContextVar[str | None] = ContextVar("brain", default=None)
 STATIC = Path(__file__).parent / "static"
 MAX_SESSIONS = 200
 MAX_UPLOAD_CHARS = 20_000_000  # about 20 MB of text
@@ -57,6 +59,7 @@ class Message(BaseModel):
     llm: bool = True
     remember: bool = False  # the user's consent to keep case notes on this computer
     charts: str = Field(default="labels", pattern="^(labels|local|cloud)$")
+    brain: str | None = Field(default=None, max_length=120)  # e.g. "local:qwen2.5:7b", "cloud"
 
 
 class SessionOnly(BaseModel):
@@ -86,14 +89,32 @@ def create_app(model: str | None = None,
                sources: list[str] | None = None,
                memory_dir: str | Path | None = DEFAULT_DIR,
                vision: dict | None = None,
-               settings_path: str | Path | None = None, admin: bool = True) -> FastAPI:
+               settings_path: str | Path | None = None, admin: bool = True,
+               brains: dict[str, Callable[[], ChatClient]] | None = None) -> FastAPI:
     """`sources`: databases (SQLite path or SQLAlchemy URL) or folders to connect, read-only."""
     settings = Settings(settings_path)
     if model:
         settings.values["model"] = model
+    if brains is None and client_factory is None:  # find the brains this computer offers
+        brains = {f"local:{m}": (lambda m=m: OllamaClient(model=m)) for m in local_text_models()}
+        if (cloud := cloud_llm()) is not None:
+            brains["cloud"] = lambda: cloud
+    brains = brains or {}
+    brain_info = {k: {"id": k, "where": "cloud" if k == "cloud" else "local",
+                      "label": (f"Cloud · {make().model} · {make().host}" if k == "cloud"
+                                else brain_label(k.split(":", 1)[1]))}
+                  for k, make in brains.items()}
+
+    def default_brain() -> str:
+        wanted = f"local:{settings.values['model']}"
+        return wanted if wanted in brains or not brains else next(iter(brains))
+
     if client_factory is None:
         def client_factory(use_llm: bool) -> ChatClient | None:
-            return OllamaClient(model=settings.values["model"]) if use_llm else None
+            if not use_llm:
+                return None
+            make = brains.get(BRAIN.get() or default_brain())
+            return make() if make else OllamaClient(model=settings.values["model"])
     base_factory = client_factory
 
     def client_factory(use_llm: bool) -> ChatClient | None:
@@ -126,6 +147,7 @@ def create_app(model: str | None = None,
     @app.get("/api/info")
     def info() -> dict:
         return {"bot_name": BOT_NAME, "model": settings.values["model"],
+                "brains": list(brain_info.values()), "default_brain": default_brain(),
                 "connected": catalog.summary() if catalog else None,
                 "tables": catalog.describe() if catalog else [],
                 "vision": {"local": vision["local"].model if "local" in vision else None,
@@ -230,7 +252,11 @@ def create_app(model: str | None = None,
             events.put((kind, data))
 
         def work() -> None:
+            BRAIN.set(body.brain if body.brain in brains else None)
             trace = start_trace(body.session, body.message)
+            if body.brain in brains:
+                decide("brain", f"Using the {brain_info[body.brain]['label']} brain "
+                                "(chosen in the ⚙️ menu).")
             try:
                 conversation.respond(session, body.message, body.llm, emit, body.remember,
                                      body.charts)
