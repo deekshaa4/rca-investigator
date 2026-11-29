@@ -15,6 +15,14 @@ from typing import Any
 
 DEFAULT_HOST = os.environ.get("RCA_OLLAMA_HOST", "http://localhost:11434")
 DEFAULT_MODEL = os.environ.get("RCA_MODEL", "qwen2.5:3b")
+NUM_CTX = 8192  # most text the local model may hold at once
+
+
+def context_for(*texts: str | None, reply_tokens: int = 1500) -> int:
+    """A reading window just big enough for this request: small windows keep the model
+    fast and on the graphics chip, which matters on 8 GB Macs."""
+    need = sum(len(t or "") for t in texts) / 3.2 + reply_tokens
+    return int(min(NUM_CTX, max(4096, -(-need // 1024) * 1024)))
 
 
 class LLMError(RuntimeError):
@@ -22,7 +30,7 @@ class LLMError(RuntimeError):
 
 
 class OllamaClient:
-    def __init__(self, model: str = DEFAULT_MODEL, host: str = DEFAULT_HOST, timeout: float = 300):
+    def __init__(self, model: str = DEFAULT_MODEL, host: str = DEFAULT_HOST, timeout: float = 600):
         self.model = model
         self.host = host.rstrip("/")
         self.timeout = timeout
@@ -65,7 +73,8 @@ class OllamaClient:
             "model": self.model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": temperature},
+            "options": {"temperature": temperature,
+                        "num_ctx": context_for(prompt, system, str(json_schema or ""))},
         }
         if json_schema is not None:
             payload["format"] = json_schema
@@ -81,7 +90,7 @@ class OllamaClient:
         messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
         payload = {"model": self.model, "messages": messages, "stream": True,
-                   "options": {"temperature": temperature}}
+                   "options": {"temperature": temperature, "num_ctx": context_for(prompt, system)}}
         req = urllib.request.Request(f"{self.host}/api/chat", data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         try:

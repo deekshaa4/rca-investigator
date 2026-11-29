@@ -37,6 +37,8 @@ DOC_TYPES = {".pdf", ".docx", ".txt", ".md", ".log", ".rtf", ".html", ".htm", ".
 CHUNK_CHARS = 1800
 MODEL_CHUNKS = 6  # pieces the language model reads closely (all pieces get the rule scan)
 MAX_FACTS = 40
+WHOLE_DOC_CHARS = 14_000  # shorter than this: the model reads every line, not a selection
+MAX_LINES = 260
 FACT_TYPES = ("cause", "symptom", "event", "action", "context", "chart")
 
 CAUSE = re.compile(r"\b(because|due to|caused by|root cause|as a result of|triggered by|led to|"
@@ -57,6 +59,10 @@ EVENT = re.compile(r"\b(deployed|released|changed|updated|upgraded|migrat\w+|lau
                    r"started|enabled|disabled|switched|installed|configured|removed|"
                    r"\d{1,2}:\d{2}|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
                    r"yesterday|this morning|last night)\b", re.IGNORECASE)
+PENDING = re.compile(r"\b(results? (were |are )?not (yet )?available|not yet (known|confirmed|"
+                     r"available)|awaiting (results?|confirmation|analysis)|remain(s|ed)? "
+                     r"unconfirmed|still (under investigation|pending)|pending (results?|"
+                     r"analysis|investigation|confirmation))\b", re.IGNORECASE)
 CATEGORY_WORDS = [
     ("deployment", r"deploy|release|version|rollout|new build|update[ds]? to v"),
     ("config_change", r"config|setting|feature flag|\bflag\b|parameter|threshold|limit"),
@@ -70,15 +76,33 @@ QA_SYSTEM = """You are CuteBot, a friendly incident investigator. Answer the que
 ONLY the passages below and cite pages like [p.2]. If the passages don't answer it, say so.
 At most 4 sentences."""
 DOC_SYSTEM = """You are a careful incident investigator doing root cause analysis from
-documents. The numbered evidence are exact quotes from the user's documents.
+documents. The numbered lines are exact quotes from the user's documents.
 Rules:
-- Use ONLY the numbered evidence. Cite the IDs (like "E3") behind every factor.
+- Use ONLY the numbered lines. Cite their IDs (like "F3") behind every factor. Labels
+  the document uses itself (like "E04" or "Section 2") are not IDs.
 - Separate symptoms (what people saw) from causes (what made it happen).
-- A cause must be supported by a quote that states or clearly implies it.
-- If the evidence doesn't say what caused it, return an empty list of factors.
+- A cause must be supported by lines that state or clearly show it.
+- If the documents don't show what caused it, return an empty list of factors.
+How to reason:
+- Find the trigger: what physically or technically stopped working. Prefer measurements,
+  logs, status codes and maintenance records over people's impressions or guesses.
+- If the question also asks why it wasn't noticed, stopped or caught in time, find that
+  separately (alerts, checks, procedures) and give it as its own factor.
+- Compare with any normal ranges, baselines or other days in the documents: a condition
+  that also happened on normal days without the problem is not the cause. Put it in
+  ruled_out with that reason.
+- Something only found afterwards, whose earlier state isn't recorded, is uncertain: give
+  it low confidence or rule it out.
+- If a result that would confirm the cause is still pending, lower your confidence.
+- Don't present estimates as confirmed facts, and don't blame a named person unless the
+  documents do.
+- Each factor's description names the cause itself (what failed or went wrong), not the
+  symptom: "Unit X didn't restart after maintenance", not "The temperature rose".
+- For ruled_out, test the other suspects the documents mention (busy periods, staffing,
+  damage found afterwards, outages) against the normal days or records.
 - what_happened: one or two plain sentences describing the incident.
 - Categories: deployment, config_change, traffic, dependency (an outside service or
-  supplier), infrastructure (own servers, network, capacity), data, unknown.
+  supplier), infrastructure (own equipment, servers, network, capacity), data, unknown.
 - Be concise and specific."""
 FACT_PROMPT = """Read this part of a document and list the facts that matter for finding
 out what went wrong. For each fact give its type (cause, symptom, event, action or
@@ -229,7 +253,7 @@ SUMMARY_SYSTEM = """You summarise documents for a busy reader. Use ONLY the docu
 Say what kind of document it is, then give the key points as short bullet points
 (important names, dates, amounts and totals, copied exactly). Mention anything unusual.
 Do not invent anything. At most 8 bullet points.{hint}"""
-SUMMARY_CHARS = 7000
+SUMMARY_CHARS = 14_000
 
 
 def _unverified_numbers(summary: str, source: str) -> list[str]:
@@ -305,6 +329,32 @@ def rule_facts(chunk: Chunk) -> list[dict]:
                               "chunk": chunk})
                 break
     return facts
+
+
+def line_facts(chunk: Chunk) -> list[dict]:
+    """Every line of a piece, each typed by the wording rules (context if none match)."""
+    facts = []
+    for line in chunk.text.splitlines():
+        line = re.sub(r"\s{2,}", "  ", line).strip(" -•*\t")
+        if len(line) < 4:
+            continue
+        kind = next((k for k, rule in (("cause", CAUSE), ("action", ACTION),
+                                       ("symptom", SYMPTOM), ("event", EVENT))
+                     if rule.search(line)), "context")
+        facts.append({"type": kind, "statement": line, "quote": line[:400], "chunk": chunk})
+    return facts
+
+
+def doc_prompt(question: str, evidence: list[dict]) -> str:
+    """The whole (short) document, one numbered line each, plus the tasks."""
+    lines, page = [f"Question: {question}", "", "Document, line by line:"], None
+    for e in evidence:
+        if e["source"] != page:
+            page = e["source"]
+            lines.append(f"--- {page} ---")
+        lines.append(f"{e['id']} {e['summary'].split(': ', 1)[-1].strip(chr(34))}")
+    tasks = build_prompt(question, [])
+    return "\n".join(lines) + "\n" + tasks[tasks.index("\nTasks:"):]
 
 
 def model_facts(chunk: Chunk, client: ChatClient) -> tuple[list[dict], int, int]:
@@ -401,6 +451,11 @@ def assess_documents(evidence: list[dict], factors: list[dict]) -> Sufficiency:
           "Details to rule out the other suggested causes")
     check(0.10, 1.0 if "action" in kinds else 0.0, "Fixes or follow-ups are described.",
           "No fix or follow-up is described.")
+    pending = next((e for e in evidence if PENDING.search(e.get("summary", ""))), None)
+    if pending is not None:
+        reasons.append("✗ The documents say some results are still pending, so the cause "
+                       "can't be confirmed yet.")
+        missing.append("The pending results (for example lab tests or final checks)")
     reasons.append("ℹ Based on documents only: no numbers were checked.")
 
     score = round(min(score, 1.0), 2)
@@ -410,6 +465,8 @@ def assess_documents(evidence: list[dict], factors: list[dict]) -> Sufficiency:
 
     verdict = (Verdict.SUFFICIENT if score >= rules.SUFFICIENT_AT
                else Verdict.PARTIAL if score >= rules.PARTIAL_AT else Verdict.INSUFFICIENT)
+    if verdict == Verdict.SUFFICIENT and pending is not None:
+        verdict = Verdict.PARTIAL
     if verdict != Verdict.INSUFFICIENT and not factors:
         verdict = Verdict.INSUFFICIENT
     return Sufficiency(verdict=verdict, score=score, reasons=reasons,
@@ -455,9 +512,13 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
     chunks = [c for d in documents for c in d.chunks]
     names = ", ".join(d.name for d in documents)
     step("doc_read", f"Reading every part of {names} ({len(chunks)} pieces)...")
-    facts = [f for c in chunks for f in rule_facts(c)]
+    whole = client is not None and sum(len(c.text) for c in chunks) <= WHOLE_DOC_CHARS
+    facts = [f for c in chunks for f in (line_facts(c) if whole else rule_facts(c))]
     checked = rejected = 0
-    if client is not None:
+    if whole:
+        step("doc_read", "It's short enough to read every line closely, so I'll give the "
+                         "whole thing to the AI.")
+    elif client is not None:
         close = rank_chunks(chunks, question, MODEL_CHUNKS)
         for n, chunk in enumerate(close, start=1):
             step("doc_read", f"Reading page {chunk.page} of {chunk.document} closely "
@@ -470,9 +531,12 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
             facts = found + facts  # the model's facts first, then the rule scan
     found_charts = sum(len(d.charts) for d in documents)
     chart_facts, charts_read = _chart_facts(documents, vision, step) if found_charts else ([], 0)
-    facts = _dedupe(chart_facts + facts)
-    order = {"cause": 0, "event": 1, "chart": 2, "symptom": 3, "action": 4, "context": 5}
-    facts = sorted(facts, key=lambda f: order[f["type"]])[:MAX_FACTS]
+    if whole:  # keep the document's own order, so the AI reads it as written
+        facts = (chart_facts + facts)[:MAX_LINES]
+    else:
+        facts = _dedupe(chart_facts + facts)
+        order = {"cause": 0, "event": 1, "chart": 2, "symptom": 3, "action": 4, "context": 5}
+        facts = sorted(facts, key=lambda f: order[f["type"]])[:MAX_FACTS]
     counts = {k: sum(f["type"] == k for f in facts) for k in FACT_TYPES}
     step("doc_facts", f"Found {len(facts)} facts: {counts['cause']} about causes, "
                       f"{counts['symptom']} symptoms, {counts['event']} events, "
@@ -483,14 +547,14 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
                            f"word for word; {rejected} removed.")
 
     evidence = [{
-        "id": f"E{i}", "kind": "document", "source": f"{f['chunk'].document} p.{f['chunk'].page}",
+        "id": f"F{i}", "kind": "document", "source": f"{f['chunk'].document} p.{f['chunk'].page}",
         "summary": (f"Chart (read from the picture on p.{f['chunk'].page}): {f['quote']}"
                     if f.get("seen") else f"{f['type'].capitalize()}: \"{f['quote']}\""),
         "timestamp": None,
         "fact_type": f["type"], "chunk_id": f["chunk"].id,
     } for i, f in enumerate(facts, start=1)]
     if not evidence:
-        evidence = [{"id": "E1", "kind": "document", "source": names, "timestamp": None,
+        evidence = [{"id": "F1", "kind": "document", "source": names, "timestamp": None,
                      "summary": "The documents were read, but no sentence describes a "
                                 "problem, cause or action.", "fact_type": "context",
                      "chunk_id": ""}]
@@ -505,12 +569,16 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
         schema["properties"]["what_happened"] = {"type": "string"}
         schema["required"] = [*schema.get("required", []), "what_happened"]
         try:
-            reply = client.chat_json(build_prompt(question, evidence), schema, system=DOC_SYSTEM)
+            prompt = (doc_prompt(question, evidence) if whole
+                      else build_prompt(question, evidence))
+            reply = client.chat_json(prompt, schema, system=DOC_SYSTEM)
             factors, ruled_out, actions, stats = _clean(reply, evidence)
             guard.update(stats)
             summary = (reply.get("what_happened") or "").strip() or None
         except LLMError as exc:
             step("model_done", f"The language model isn't available ({exc}); using my rules.")
+            if whole:  # the line-by-line view is only meant for the AI
+                return investigate_documents(question, documents, None, on_step, vision)
     if not factors:
         best = next((e for e in evidence if e["fact_type"] == "cause"), None)
         if best is not None:

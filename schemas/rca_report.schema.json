@@ -142,7 +142,7 @@
       "properties": {
         "id": {
           "description": "Evidence ID, e.g. 'E1'",
-          "pattern": "^E\\d+$",
+          "pattern": "^[EF]\\d+$",
           "title": "Id",
           "type": "string"
         },

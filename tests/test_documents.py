@@ -4,6 +4,7 @@ import json
 from fastapi.testclient import TestClient
 from test_ingest import tiny_pdf
 
+from rca_investigator import documents
 from rca_investigator.chat import Conversation, Session
 from rca_investigator.documents import (
     answer_from_documents,
@@ -66,7 +67,8 @@ def test_document_without_dates_is_investigated_by_rules():
     assert all(e.kind.value == "document" for e in report.evidence)
 
 
-def test_model_facts_keep_only_real_quotes():
+def test_model_facts_keep_only_real_quotes(monkeypatch):
+    monkeypatch.setattr(documents, "WHOLE_DOC_CHARS", 0)  # act like a long document
     doc = document_from_text("review.txt", POSTMORTEM)
     report = investigate_documents("What caused the outage?", [doc], FactReader())
     g = report.guardrails
@@ -136,3 +138,40 @@ def test_pasted_document_wins_over_connected_database(tmp_path):
                                           "message": POSTMORTEM + "\nWhat went wrong?",
                                           "llm": False}).text
     assert "connection limit" in text and "service_metrics_5min" not in text
+
+
+def test_short_document_is_read_whole():
+    """A short document goes to the AI line by line, and facts aren't picked out first."""
+    seen = {}
+
+    class WholeReader(FactReader):
+        def chat_json(self, prompt, json_schema, system=None):
+            assert "facts" not in json_schema["properties"]  # no picking step
+            seen["prompt"] = prompt
+            return super().chat_json(prompt, json_schema, system)
+
+    doc = document_from_text("review.txt", POSTMORTEM)
+    report = investigate_documents("What caused the outage?", [doc], WholeReader())
+    assert "Document, line by line:" in seen["prompt"]
+    assert "alert when the connection pool" in seen["prompt"]  # every line, not a selection
+    assert report.contributing_factors[0].evidence_ids[0].startswith("F")
+    assert report.summary == "Payments failed during the sale."
+
+
+def test_pending_results_keep_the_verdict_partial():
+    from rca_investigator.documents import assess_documents
+    ev = [{"id": "F1", "summary": 'Cause: "The pump failed because the seal broke."',
+           "fact_type": "cause", "chunk_id": "a"},
+          {"id": "F2", "summary": 'Event: "At 02:00 the pump stopped; at 03:00 it was fixed."',
+           "fact_type": "event", "chunk_id": "b"},
+          {"id": "F3", "summary": 'Symptom: "Customers could not get water."',
+           "fact_type": "symptom", "chunk_id": "b"},
+          {"id": "F4", "summary": 'Action: "We restarted the pump and will check seals."',
+           "fact_type": "action", "chunk_id": "c"}]
+    factor = [{"evidence_ids": ["F1", "F2"]}]
+    assert assess_documents(ev, factor).verdict.value == "sufficient"
+    ev.append({"id": "F5", "summary": 'Context: "Laboratory results were not available."',
+               "fact_type": "context", "chunk_id": "c"})
+    result = assess_documents(ev, factor)
+    assert result.verdict.value == "partial"
+    assert any("pending" in r for r in result.reasons)

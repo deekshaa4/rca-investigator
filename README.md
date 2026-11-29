@@ -89,9 +89,9 @@ The page has a calm, modern design: a welcoming start screen with suggestion chi
 Not every incident comes with numbers. Upload an incident write-up, emails or meeting notes (PDF, Word, text), or paste the story into the chat, and CuteBot investigates the text itself, on any topic (software, deliveries, operations, ...):
 
 1. **Every part is read.** The document is split into pieces (pages, then sections) and every piece is scanned for sentences describing causes, symptoms, events and actions.
-2. **The most relevant pieces are read closely** by the language model, which writes down each fact with an **exact quote**.
+2. **Short documents are read whole:** up to about 14,000 characters, the model gets every line, numbered (F1, F2, ...), so nothing important is left out. For longer documents, **the most relevant pieces are read closely** by the language model, which writes down each fact with an **exact quote**.
 3. **Quote check:** a fact is kept only if its quote really appears in the document, so the model cannot invent evidence.
-4. The model tells the story from the numbered facts; **rules** judge whether the documents are enough: is a cause actually stated, is it backed by more than one passage, are other causes suggested, is there a timeline?
+4. The model tells the story from the numbered lines or facts, following investigator rules: find what actually broke (measurements and logs over impressions), explain separately why it wasn't caught, and rule out anything that also happened on normal days. **Rules** then judge whether the documents are enough: is a cause actually stated, is it backed by more than one passage, are other causes suggested, is there a timeline, and are results still pending (then it says *partial* at most)?
 5. **Follow-up questions** ("was it staff shortages?") are answered from the most relevant passages, with page references.
 
 **Charts inside PDFs (local first, cloud optional).** CuteBot finds the pages that contain a chart and always reads the chart's caption and labels, instantly and on your computer. To have it *look at the picture* too (the trend, a sudden jump, when it happened), pick an option in the 📊 menu:

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, model_validator
 
-EVIDENCE_ID_PATTERN = r"^E\d+$"
+EVIDENCE_ID_PATTERN = r"^[EF]\d+$"  # E: numbers and records, F: document lines
 
 
 class EvidenceKind(str, Enum):
