@@ -98,12 +98,18 @@ How to reason:
   documents do.
 - Each factor's description names the cause itself (what failed or went wrong), not the
   symptom: "Unit X didn't restart after maintenance", not "The temperature rose".
+- Dig one level deeper: for each factor, find the record that explains WHY it happened
+  (a status code, a config comparison, a deferred repair, a skipped check) and name the
+  specific thing (its name, code or number) in the description or why_chain.
 - For ruled_out, test the other suspects the documents mention (busy periods, staffing,
-  damage found afterwards, outages) against the normal days or records.
+  damage found afterwards, outages) against the normal days or records. Only rule out
+  what the records argue against, and give a reason that agrees with the cited lines.
+  Never call something normal if a line says otherwise. If a condition did happen and
+  made things worse (like fewer staff), mention it in a why_chain instead.
 - what_happened: one or two plain sentences describing the incident.
 - Categories: deployment, config_change, traffic, dependency (an outside service or
   supplier), infrastructure (own equipment, servers, network, capacity), data, unknown.
-- Be concise and specific."""
+- Be concise and specific. Write compact JSON without extra spaces or line breaks."""
 FACT_PROMPT = """Read this part of a document and list the facts that matter for finding
 out what went wrong. For each fact give its type (cause, symptom, event, action or
 context), a short plain statement, and the exact quote copied word for word from the text.
@@ -331,21 +337,86 @@ def rule_facts(chunk: Chunk) -> list[dict]:
     return facts
 
 
-def line_facts(chunk: Chunk) -> list[dict]:
-    """Every line of a piece, each typed by the wording rules (context if none match)."""
-    facts = []
-    for line in chunk.text.splitlines():
-        line = re.sub(r"\s{2,}", "  ", line).strip(" -•*\t")
+CODE_NAME = re.compile(r"\b(?=[A-Za-z0-9_.-]*[A-Za-z])(?=[A-Za-z0-9_.-]*[-_.\d])"
+                       r"[A-Za-z0-9][A-Za-z0-9_.-]{4,}[A-Za-z0-9]\b")
+
+
+def _edits(a: str, b: str) -> int:
+    """How many single-character changes turn a into b (small strings only)."""
+    row = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        prev, row[0] = row[0], i
+        for j, cb in enumerate(b, 1):
+            prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (ca != cb))
+    return row[-1]
+
+
+def similar_names(text: str) -> list[tuple[str, str]]:
+    """Code-like names (groups, hosts, settings, tickets) that are almost the same, such as
+    ALERTS-NIGHT and ALERTS-NIGHTS: often a typo or a rename behind a broken link.
+    Names that only differ in digits (ticket 3812 and 3813) are left out."""
+    names = sorted({m.group(0).strip(".-_") for m in CODE_NAME.finditer(text)
+                    if any(c.isupper() for c in m.group(0))})
+    pairs = []
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if abs(len(a) - len(b)) > 2 or a.lower() == b.lower():
+                continue
+            if _edits(a, b) <= 2:
+                ops = SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+                diff = "".join(a[i1:i2] + b[j1:j2] for tag, i1, i2, j1, j2 in ops
+                               if tag != "equal")
+                if any(c.isalpha() for c in diff):
+                    pairs.append((a, b))
+    return pairs[:5]
+
+
+def _repeated_lines(chunks: list[Chunk]) -> set[str]:
+    """Page headers and footers: lines that come back on several pages."""
+    pages: dict[str, set] = {}
+    for c in chunks:
+        for line in c.text.splitlines():
+            key = re.sub(r"\d+", "#", line.strip())
+            if len(key) > 3:
+                pages.setdefault(key, set()).add((c.document, c.page))
+    return {k for k, v in pages.items() if len(v) >= 2}
+
+
+def _units(text: str, skip: set[str] = frozenset()) -> list[str]:
+    """The lines of a piece, with wrapped sentences joined back together."""
+    out: list[str] = []
+    for raw in text.splitlines():
+        if re.sub(r"\d+", "#", raw.strip()) in skip:
+            continue
+        line = re.sub(r"\s{2,}", "  ", raw).strip(" -•*\t")
         if len(line) < 4:
             continue
+        prev = out[-1] if out else ""
+        wrapped = prev and not re.search(r"[.!?:;\"”)]$", prev) and (
+            line[0].islower() or (len(prev) >= 70 and "  " not in prev))
+        speaker = (prev and len(prev) < 60 and line[0] in "\"“'"
+                   and not re.search(r"[.!?:;\"”]$", prev))  # "Night supervisor" + their words
+        if speaker and len(prev) + len(line) < 900:
+            out[-1] = f"{prev}: {line}"
+        elif wrapped and len(prev) + len(line) < 600:
+            out[-1] = f"{prev} {line}"
+        else:
+            out.append(line)
+    return out
+
+
+def line_facts(chunk: Chunk, skip: set[str] = frozenset()) -> list[dict]:
+    """Every line of a piece, each typed by the wording rules (context if none match)."""
+    facts = []
+    for line in _units(chunk.text, skip):
         kind = next((k for k, rule in (("cause", CAUSE), ("action", ACTION),
                                        ("symptom", SYMPTOM), ("event", EVENT))
                      if rule.search(line)), "context")
-        facts.append({"type": kind, "statement": line, "quote": line[:400], "chunk": chunk})
+        facts.append({"type": kind, "statement": line, "quote": line[:600], "chunk": chunk})
     return facts
 
 
-def doc_prompt(question: str, evidence: list[dict]) -> str:
+def doc_prompt(question: str, evidence: list[dict], names: list[tuple[str, str]] = ()) -> str:
     """The whole (short) document, one numbered line each, plus the tasks."""
     lines, page = [f"Question: {question}", "", "Document, line by line:"], None
     for e in evidence:
@@ -353,8 +424,53 @@ def doc_prompt(question: str, evidence: list[dict]) -> str:
             page = e["source"]
             lines.append(f"--- {page} ---")
         lines.append(f"{e['id']} {e['summary'].split(': ', 1)[-1].strip(chr(34))}")
+    if names:
+        lines += ["", "Look closely: these names in the document are almost the same, which "
+                      "can be a typo or rename that broke something: "
+                  + "; ".join(f"{a} vs {b}" for a, b in names) + "."]
     tasks = build_prompt(question, [])
     return "\n".join(lines) + "\n" + tasks[tasks.index("\nTasks:"):]
+
+
+GENERIC = set("""cause caused causes primary main root issue problem incident factor reason
+rise rose increase increased level levels were was the that this which their there because
+temperature during period other normal within range""".split())  # noqa: SIM905
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]{5,}", text.lower()) if w not in GENERIC}
+
+
+def _consistent_ruled_out(question: str, factors: list[dict], ruled_out: list[dict],
+                          step) -> list[dict]:
+    """Drop "ruled out" items that the factors rely on: the AI can't both use a fact
+    as support and rule it out (e.g. "fewer staff" in a why-chain and in ruled_out)."""
+    used = set().union(*(_words(" ".join(f["why_chain"] + [f["description"]]))
+                         for f in factors)) - _words(question) if factors else set()
+    kept = []
+    for r in ruled_out:
+        overlap = (_words(r["hypothesis"]) - _words(question)) & used
+        if overlap:
+            step("ruled_out_dropped", f"Didn't rule out \"{r['hypothesis']}\": the main "
+                                      f"factors rely on it ({', '.join(sorted(overlap))}).")
+        else:
+            kept.append(r)
+    return kept
+
+
+def _add_name_clues(factors: list[dict], evidence: list[dict],
+                    names: list[tuple[str, str]]) -> None:
+    """Point out almost-identical names in the lines a factor rests on (a likely typo)."""
+    for a, b in names:
+        ids = [e["id"] for e in evidence if a in e["summary"] or b in e["summary"]]
+        for f in factors:
+            if set(ids) & set(f["evidence_ids"]):
+                f["why_chain"] = [*f["why_chain"][:4],
+                                  (f"Clue: the documents use two almost identical names, {a} "
+                                   f"and {b} ({', '.join(ids[:4])}). A typo or rename like "
+                                   "this can break a link.")]
+                f["evidence_ids"] = list(dict.fromkeys(f["evidence_ids"] + ids[:4]))
+                break
 
 
 def model_facts(chunk: Chunk, client: ChatClient) -> tuple[list[dict], int, int]:
@@ -513,7 +629,8 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
     names = ", ".join(d.name for d in documents)
     step("doc_read", f"Reading every part of {names} ({len(chunks)} pieces)...")
     whole = client is not None and sum(len(c.text) for c in chunks) <= WHOLE_DOC_CHARS
-    facts = [f for c in chunks for f in (line_facts(c) if whole else rule_facts(c))]
+    skip = _repeated_lines(chunks) if whole else set()
+    facts = [f for c in chunks for f in (line_facts(c, skip) if whole else rule_facts(c))]
     checked = rejected = 0
     if whole:
         step("doc_read", "It's short enough to read every line closely, so I'll give the "
@@ -569,11 +686,18 @@ def investigate_documents(question: str, documents: list[Document], client: Chat
         schema["properties"]["what_happened"] = {"type": "string"}
         schema["required"] = [*schema.get("required", []), "what_happened"]
         try:
-            prompt = (doc_prompt(question, evidence) if whole
+            names = similar_names("\n".join(c.text for c in chunks))
+            if names:
+                step("doc_names", "Spotted names that are almost the same: "
+                     + "; ".join(f"{a} / {b}" for a, b in names) + ".")
+            prompt = (doc_prompt(question, evidence, names) if whole
                       else build_prompt(question, evidence))
             reply = client.chat_json(prompt, schema, system=DOC_SYSTEM)
             factors, ruled_out, actions, stats = _clean(reply, evidence)
             guard.update(stats)
+            if whole:
+                ruled_out = _consistent_ruled_out(question, factors, ruled_out, step)
+                _add_name_clues(factors, evidence, names)
             summary = (reply.get("what_happened") or "").strip() or None
         except LLMError as exc:
             step("model_done", f"The language model isn't available ({exc}); using my rules.")

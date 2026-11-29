@@ -175,3 +175,40 @@ def test_pending_results_keep_the_verdict_partial():
     result = assess_documents(ev, factor)
     assert result.verdict.value == "partial"
     assert any("pending" in r for r in result.reasons)
+
+
+def test_similar_names_are_spotted():
+    from rca_investigator.documents import similar_names
+    text = ("Alerts go to group OPS-NIGHT. On 11 Oct the export lists OPS-NIGHTS instead. "
+            "Tickets M-3812 and M-3813 were closed. Room A and Room B are fine.")
+    assert similar_names(text) == [("OPS-NIGHT", "OPS-NIGHTS")]
+
+
+def test_wrapped_lines_and_speakers_are_joined():
+    from rca_investigator.documents import _units
+    text = ("The engineer noted that the pump made a strange noise before it stopped and\n"
+            "was restarted later.\n"
+            "Night supervisor, interviewed 10:20\n"
+            "\u201cI did not get a text.\u201d\n"
+            "02:00  4.6\u00b0C  Unloading begins\n"
+            "02:25  5.4\u00b0C  Threshold breach")
+    units = _units(text)
+    assert units[0].endswith("before it stopped and was restarted later.")
+    assert units[1].startswith("Night supervisor, interviewed 10:20: \u201cI did not")
+    assert units[2:] == ["02:00  4.6\u00b0C  Unloading begins", "02:25  5.4\u00b0C  Threshold breach"]
+
+
+def test_ruled_out_cannot_contradict_the_factors_and_names_get_a_clue():
+    from rca_investigator.documents import _add_name_clues, _consistent_ruled_out
+    factors = [{"description": "Alerts were not delivered", "evidence_ids": ["F2"],
+                "why_chain": ["Only 6 of 8 night staff were present, so nobody checked"]}]
+    ruled = [{"hypothesis": "Staff shortage caused it", "reason": "staff was fine"},
+             {"hypothesis": "A power cut", "reason": "no mains interruption recorded"}]
+    kept = _consistent_ruled_out("Why was nobody alerted?", factors, ruled, lambda *a: None)
+    assert [r["hypothesis"] for r in kept] == ["A power cut"]
+    evidence = [{"id": "F1", "summary": "Group OPS-NIGHT had three recipients."},
+                {"id": "F2", "summary": "Event sent to OPS-NIGHT: status ROUTE_NOT_FOUND."},
+                {"id": "F3", "summary": "Export lists OPS-NIGHTS with three recipients."}]
+    _add_name_clues(factors, evidence, [("OPS-NIGHT", "OPS-NIGHTS")])
+    assert "OPS-NIGHTS" in factors[0]["why_chain"][-1]
+    assert factors[0]["evidence_ids"] == ["F2", "F1", "F3"]
