@@ -309,6 +309,79 @@ def cmd_demo_db(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doc_eval(args: argparse.Namespace) -> int:
+    """Investigate generated documents with known answers and score the results."""
+    import csv
+    import time
+    from pathlib import Path
+
+    from .docsim import DOMAINS, generate_documents, score_document_report
+    from .documents import document_from_text, investigate_documents
+    from .llm import OllamaClient
+
+    domains = args.domains.split(",") if args.domains else list(DOMAINS)
+    docs = generate_documents(args.n, seed=args.seed, domains=domains)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    client = None if args.no_llm else OllamaClient(model=args.model)
+    rows = []
+    for doc in docs:
+        (out / f"{doc.id}.txt").write_text(doc.text, encoding="utf-8")
+        start = time.time()
+        report = investigate_documents("What caused the problem, and why wasn't it noticed "
+                                       "sooner?", [document_from_text(f"{doc.id}.txt", doc.text)],
+                                       client)
+        row = {"id": doc.id, **score_document_report(report, doc.truth),
+               "seconds": round(time.time() - start)}
+        (out / f"{doc.id}.report.json").write_text(report.model_dump_json(indent=2),
+                                                   encoding="utf-8")
+        rows.append(row)
+        print(f"{doc.id} {row['domain']:<14} trigger_top={row['trigger_top']!s:<5} "
+              f"detection={row['detection_found']!s:<5} herring={row['herring_blamed']!s:<5} "
+              f"verdict={row['verdict']}/{row['expected']} {row['seconds']}s", flush=True)
+    with (out / "scores.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    n = len(rows)
+
+    def share(key: str) -> str:
+        vals = [r[key] for r in rows if r[key] is not None]
+        return f"{sum(vals)}/{len(vals)}" if vals else "-"
+
+    print(f"\n{n} documents, model {'rules only' if client is None else args.model}")
+    for key, label in [("trigger_top", "Main cause ranked first"),
+                       ("trigger_found", "Main cause found"),
+                       ("detection_found", "Why it wasn't noticed found"),
+                       ("typo_named", "Misspelled name spotted"),
+                       ("verdict_ok", "Verdict right"),
+                       ("herring_blamed", "Red herring blamed (lower is better)")]:
+        print(f"  {label:<38} {share(key)}")
+    print(f"  {'Invented evidence IDs':<38} {sum(r['ids_invented'] for r in rows)}")
+    print(f"Saved to {out}/scores.csv")
+    return 0
+
+
+def cmd_doc_train_data(args: argparse.Namespace) -> int:
+    """Write chat examples (document prompt -> ideal answer) for fine-tuning."""
+    import json
+    from pathlib import Path
+
+    from .docsim import generate_documents, training_example
+
+    domains = args.domains.split(",")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, n, seed in (("train", args.n, args.seed), ("valid", max(4, args.n // 10),
+                                                         args.seed + 1000)):
+        docs = generate_documents(n, seed=seed, domains=domains)
+        with (out / f"{name}.jsonl").open("w", encoding="utf-8") as f:
+            for doc in docs:
+                f.write(json.dumps(training_example(doc)[0], ensure_ascii=False) + "\n")
+        print(f"{name}: {n} examples from {', '.join(domains)} -> {out / f'{name}.jsonl'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="rca", description="Evidence-first root cause analysis")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -378,6 +451,26 @@ def main(argv: list[str] | None = None) -> int:
     srcs = sub.add_parser("sources", help="show the tables found in databases or folders")
     srcs.add_argument("--source", action="append", required=True)
     srcs.set_defaults(func=cmd_sources)
+
+    de = sub.add_parser("doc-eval", help="score document mode on generated documents "
+                                         "with known answers")
+    de.add_argument("--n", type=int, default=12, help="how many documents")
+    de.add_argument("--seed", type=int, default=99)
+    de.add_argument("--domains", default="", help="comma-separated, e.g. cold_store,"
+                                                  "bakery_oven (default: all)")
+    de.add_argument("--model", default="qwen2.5:3b")
+    de.add_argument("--no-llm", action="store_true", help="rules only")
+    de.add_argument("--out", default="doc-eval")
+    de.set_defaults(func=cmd_doc_eval)
+
+    td = sub.add_parser("doc-train-data", help="write fine-tuning examples from generated "
+                                               "documents and their ideal answers")
+    td.add_argument("--n", type=int, default=300)
+    td.add_argument("--seed", type=int, default=1)
+    td.add_argument("--domains", default="cold_store,water_pumping,server_room",
+                    help="settings to train on (bakery_oven is kept back for testing)")
+    td.add_argument("--out", default="train-data")
+    td.set_defaults(func=cmd_doc_train_data)
 
     demo = sub.add_parser("demo-db", help="write a demo SQLite database to try connected mode")
     demo.add_argument("--output", default="demo.db")

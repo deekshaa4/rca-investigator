@@ -281,6 +281,26 @@ Two changes made the difference on the hard set (before: verdict 48/50, top caus
 
 The remaining misses are all "two competing changes": the data cannot tell them apart, so which one comes first is a coin toss, and the report says so.
 
+### Document mode: test set with known answers
+
+`rca doc-eval` writes incident evidence files (baseline table, timeline, equipment and change records, alert logs, interviews, a comparison with earlier days) for four settings: cold store, water pumping, server room and bakery oven. Each file has a known trigger (a worn part or a changed setting), a known reason nobody noticed (a misspelled alert group, a raised alert limit, or paused alerts with skipped checks), red herrings that also happened on normal days (a busy night, fewer staff, damage found afterwards), and a known level of certainty (confirmed, results pending, or key records missing).
+
+First check: given the ideal answer, the rules reach the right verdict on 48 of 48 files. So any verdict mistakes below come from the model's answer, not from the rules.
+
+`qwen2.5:3b`, 16 files, about 35 seconds each:
+
+| Measure | Result |
+|---|---|
+| Main cause found | 12/12 |
+| Main cause ranked first | 10/12 |
+| Why it wasn't noticed found | 15/16 |
+| Misspelled alert group spotted | 6/6 |
+| Verdict right | 8/16 |
+| Red herring blamed (lower is better) | 12/16 (nearly always "fewer staff") |
+| Invented evidence IDs | 0 |
+
+`rca doc-train-data` writes the same kind of files with their ideal answers as chat examples (`train.jsonl`, `valid.jsonl`). The bakery setting is kept out of training, so a fine-tuned model can be tested on a setting it has never seen.
+
 ## Project structure
 
 ```
